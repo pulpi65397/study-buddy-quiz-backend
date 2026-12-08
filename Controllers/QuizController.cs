@@ -26,48 +26,64 @@ public class QuizController : ControllerBase
     }
 
     [HttpPost("generate-text")]
-    public async Task<ActionResult<QuizGenerationResponseDto>> GenerateFromText([FromBody] QuizGenerationRequest request, [FromHeader(Name = "X-OpenAI-Api-Key")] string? apiKey)
+    public ActionResult<QuizGenerationResponseDto> GenerateFromText([FromBody] QuizGenerationRequest request)
     {
-        if (string.IsNullOrWhiteSpace(apiKey))
-            return BadRequest(new { message = "Podaj klucz OpenAI API." });
-
         if (string.IsNullOrWhiteSpace(request.Content))
+        {
             return BadRequest(new { message = "Treść wejściowa jest wymagana." });
+        }
 
         var questionTypes = ParseQuestionTypes(request.QuestionTypes);
-        var response = await _quizGenerationService.GenerateFromText(request.Content, request.QuestionCount, questionTypes, apiKey);
+
+        var apiKey = Request.Headers["X-OpenAI-Api-Key"].FirstOrDefault();
+        var response = _quizGenerationService.GenerateFromText(
+            request.Content,
+            request.QuestionCount,
+            questionTypes,
+            apiKey);
+
         return Ok(response);
     }
 
     [HttpPost("generate-url")]
-    public async Task<ActionResult<QuizGenerationResponseDto>> GenerateFromUrl([FromBody] QuizGenerationRequest request, [FromHeader(Name = "X-OpenAI-Api-Key")] string? apiKey)
+    public ActionResult<QuizGenerationResponseDto> GenerateFromUrl([FromBody] QuizGenerationRequest request)
     {
-        if (string.IsNullOrWhiteSpace(apiKey))
-            return BadRequest(new { message = "Podaj klucz OpenAI API." });
-
         if (string.IsNullOrWhiteSpace(request.Url))
+        {
             return BadRequest(new { message = "Adres URL jest wymagany." });
+        }
 
         var questionTypes = ParseQuestionTypes(request.QuestionTypes);
-        var response = await _quizGenerationService.GenerateFromUrl(request.Url, request.QuestionCount, questionTypes, apiKey);
+
+        var apiKey = Request.Headers["X-OpenAI-Api-Key"].FirstOrDefault();
+        var response = _quizGenerationService.GenerateFromUrl(
+            request.Url,
+            request.QuestionCount,
+            questionTypes,
+            apiKey);
+
         return Ok(response);
     }
 
     [HttpPost("generate-file")]
-    public async Task<ActionResult<QuizGenerationResponseDto>> GenerateFromFile([FromForm] IFormFile file, [FromForm] int questionCount, [FromForm] string? questionTypes, [FromHeader(Name = "X-OpenAI-Api-Key")] string? apiKey)
+    [Consumes("multipart/form-data")]
+    public ActionResult<QuizGenerationResponseDto> GenerateFromFile([FromForm] IFormFile file, [FromForm] int questionCount, [FromForm] string? questionTypes)
     {
-        if (string.IsNullOrWhiteSpace(apiKey))
-            return BadRequest(new { message = "Podaj klucz OpenAI API." });
-
         if (file is null || file.Length == 0)
+        {
             return BadRequest(new { message = "Wgraj plik PDF, DOCX lub TXT." });
+        }
 
         var content = _quizContentExtractor.ExtractText(file);
         if (string.IsNullOrWhiteSpace(content))
+        {
             return BadRequest(new { message = "Nie udało się odczytać treści z pliku." });
+        }
 
         var parsedTypes = ParseQuestionTypes(questionTypes);
-        var response = await _quizGenerationService.GenerateFromFileContent(content, questionCount, parsedTypes, apiKey);
+        var apiKey = Request.Headers["X-OpenAI-Api-Key"].FirstOrDefault();
+        var response = _quizGenerationService.GenerateFromFileContent(content, questionCount, parsedTypes, apiKey);
+
         return Ok(response);
     }
 
@@ -75,10 +91,9 @@ public class QuizController : ControllerBase
     public async Task<ActionResult<QuizGenerationResponseDto>> SaveQuiz([FromBody] SaveQuizRequest request)
     {
         if (request.Questions.Count == 0)
+        {
             return BadRequest(new { message = "Quiz musi zawierać co najmniej jedno pytanie." });
-
-        var userId = HttpContext.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
-                  ?? HttpContext.User.FindFirst("sub")?.Value;
+        }
 
         var quiz = new Quiz
         {
@@ -88,10 +103,9 @@ public class QuizController : ControllerBase
             SourceText = request.SourceText,
             SourceUrl = request.SourceUrl,
             CreatedAt = DateTime.UtcNow,
-            UserId = userId,
             Questions = request.Questions.Select(question => new Question
             {
-                Id = Guid.NewGuid(),
+                Id = question.Id,
                 Text = question.Text,
                 Type = question.Type,
                 Options = question.Options,
@@ -125,7 +139,9 @@ public class QuizController : ControllerBase
             .FirstOrDefaultAsync(x => x.QuizId == quizId && x.Id == questionId);
 
         if (question is null)
+        {
             return NotFound(new { message = "Pytanie nie zostało znalezione." });
+        }
 
         question.IsApproved = request.Approved;
         await _context.SaveChangesAsync();
@@ -133,35 +149,11 @@ public class QuizController : ControllerBase
         return Ok(new { message = request.Approved ? "Pytanie zatwierdzone." : "Pytanie odrzucone." });
     }
 
-    [HttpDelete("{quizId:guid}/questions/{questionId:guid}")]
-    public async Task<IActionResult> DeleteQuestion(Guid quizId, Guid questionId)
-    {
-        var question = await _context.Questions
-            .FirstOrDefaultAsync(x => x.QuizId == quizId && x.Id == questionId);
-
-        if (question is null)
-            return NotFound(new { message = "Pytanie nie zostało znalezione." });
-
-        _context.Questions.Remove(question);
-        await _context.SaveChangesAsync();
-
-        return Ok(new { message = "Pytanie usunięte." });
-    }
-
     [HttpGet("history")]
     public async Task<ActionResult<IEnumerable<object>>> GetHistory()
     {
-        var userId = HttpContext.User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
-                  ?? HttpContext.User.FindFirst("sub")?.Value;
-
-        var query = _context.Quizzes
+        var quizzes = await _context.Quizzes
             .Include(x => x.Questions)
-            .AsQueryable();
-
-        if (!string.IsNullOrWhiteSpace(userId))
-            query = query.Where(x => x.UserId == userId);
-
-        var quizzes = await query
             .OrderByDescending(x => x.CreatedAt)
             .Select(x => new
             {
@@ -180,7 +172,9 @@ public class QuizController : ControllerBase
     private static List<QuestionType> ParseQuestionTypes(string? questionTypes)
     {
         if (string.IsNullOrWhiteSpace(questionTypes))
-            return [];
+        {
+            return new List<QuestionType>();
+        }
 
         return ParseQuestionTypes(questionTypes
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
@@ -189,12 +183,16 @@ public class QuizController : ControllerBase
     private static List<QuestionType> ParseQuestionTypes(IEnumerable<string>? questionTypes)
     {
         if (questionTypes is null)
-            return [];
+        {
+            return new List<QuestionType>();
+        }
 
-        return questionTypes
+        var types = questionTypes
             .Where(type => !string.IsNullOrWhiteSpace(type))
             .Select(type => Enum.TryParse<QuestionType>(type, ignoreCase: true, out var parsed) ? parsed : QuestionType.MultipleChoice)
             .Distinct()
             .ToList();
+
+        return types;
     }
 }

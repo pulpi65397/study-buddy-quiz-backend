@@ -35,6 +35,11 @@ Klucz jest używany wyłącznie do wywołania OpenAI i nie jest nigdzie zapisywa
 | `POST` | `/api/quizzes/save` | Zapisz quiz do bazy danych |
 | `GET`  | `/api/quizzes/history` | Pobierz historię zapisanych quizów |
 | `PATCH`| `/api/quizzes/{quizId}/questions/{questionId}/approve` | Zatwierdź lub odrzuć pytanie |
+| `POST` | `/api/sessions` | Utwórz sesję na żywo lub asynchroniczną (PIN) |
+| `POST` | `/api/sessions/join/{pin}` | Dołącz do sesji z nickiem |
+| `GET` | `/api/sessions/{sessionId}` | Pobierz pytanie, ranking i stan sesji |
+| `POST` | `/api/sessions/{sessionId}/participants/{participantId}/answer` | Odpowiedz na aktywne pytanie |
+| `PATCH` | `/api/sessions/{sessionId}/control` | Uruchom, zatrzymaj lub przejdź do kolejnego pytania |
 | `GET`  | `/health` | Health check |
 
 ## Zmienne środowiskowe

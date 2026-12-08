@@ -30,6 +30,8 @@ public class QuizGenerationResponseDto
     public string SourceType { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
     public List<QuizGenerationQuestionDto> Questions { get; set; } = new();
+    public bool UsedFallback { get; set; }
+    public string? GenerationWarning { get; set; }
 }
 
 public class UpdateQuestionDecisionRequest
@@ -44,4 +46,26 @@ public class SaveQuizRequest
     public string? SourceText { get; set; }
     public string? SourceUrl { get; set; }
     public List<QuizGenerationQuestionDto> Questions { get; set; } = new();
+}
+
+public class CreateSessionRequest
+{
+    public Guid QuizId { get; set; }
+    public QuizSessionMode Mode { get; set; } = QuizSessionMode.Live;
+}
+
+public class JoinSessionRequest
+{
+    public string Nickname { get; set; } = string.Empty;
+}
+
+public class SubmitAnswerRequest
+{
+    public Guid QuestionId { get; set; }
+    public string Answer { get; set; } = string.Empty;
+}
+
+public class SessionActionRequest
+{
+    public string Action { get; set; } = string.Empty;
 }

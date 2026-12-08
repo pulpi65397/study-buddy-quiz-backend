@@ -46,6 +46,8 @@ CodeCoverage/
 
 # Local app data
 study-buddy-quiz.db
+study-buddy-quiz.db-shm
+study-buddy-quiz.db-wal
 Microsoft/
 AGENTS.md
 

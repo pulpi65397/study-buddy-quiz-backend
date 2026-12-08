@@ -12,58 +12,73 @@ public class QuizGenerationService
 {
     private static readonly Regex SentenceRegex = new(@"[^.!?]+[.!?]?");
     private readonly HttpClient _httpClient;
+    private readonly IConfiguration _configuration;
+    private string? _lastOpenAiError;
 
-    public QuizGenerationService(HttpClient httpClient)
+    public QuizGenerationService(HttpClient httpClient, IConfiguration configuration)
     {
         _httpClient = httpClient;
+        _configuration = configuration;
     }
 
-    public async Task<QuizGenerationResponseDto> GenerateFromText(string text, int questionCount, IReadOnlyCollection<QuestionType> questionTypes, string apiKey)
+    public QuizGenerationResponseDto GenerateFromText(string text, int questionCount, IReadOnlyCollection<QuestionType> questionTypes, string? openAiApiKey = null)
     {
         var cleanedText = NormalizeInput(text);
         var sentences = ExtractSentences(cleanedText);
-        var facts = sentences.Count > 0 ? sentences : [cleanedText];
+        var facts = sentences.Count > 0 ? sentences : new List<string> { cleanedText };
 
-        var generatedQuestions = await TryGenerateWithOpenAi(cleanedText, questionCount, questionTypes, apiKey);
-        if (generatedQuestions.Count == 0)
-        {
-            generatedQuestions = BuildFallbackQuestions(facts, questionCount, questionTypes);
-        }
+        var boundedQuestionCount = Math.Clamp(questionCount, 1, 100);
+        var generatedQuestions = TryGenerateWithOpenAi(cleanedText, boundedQuestionCount, questionTypes, openAiApiKey);
 
+        var usedFallback = false;
         return new QuizGenerationResponseDto
         {
             QuizId = Guid.NewGuid(),
             SourceType = "text",
             Title = "Quiz wygenerowany z tekstu",
-            Questions = generatedQuestions
+            Questions = generatedQuestions,
+            UsedFallback = usedFallback,
+            GenerationWarning = generatedQuestions.Count == 0
+                ? _lastOpenAiError ?? "OpenAI nie zwróciło quizu. Sprawdź klucz API i limity konta."
+                : null
         };
     }
 
-    public Task<QuizGenerationResponseDto> GenerateFromUrl(string url, int questionCount, IReadOnlyCollection<QuestionType> questionTypes, string apiKey)
+    public QuizGenerationResponseDto GenerateFromUrl(string url, int questionCount, IReadOnlyCollection<QuestionType> questionTypes, string? openAiApiKey = null)
     {
-        var sourceText = $"Artyku\u0142: {url}. Tre\u015b\u0107 z linku zosta\u0142a odczytana jako punkt startowy do generowania quizu.";
-        return GenerateFromText(sourceText, questionCount, questionTypes, apiKey);
+        var sourceText = $"Artykuł: {url}. Treść z linku została odczytana jako punkt startowy do generowania quizu.";
+        return GenerateFromText(sourceText, questionCount, questionTypes, openAiApiKey);
     }
 
-    public Task<QuizGenerationResponseDto> GenerateFromFileContent(string content, int questionCount, IReadOnlyCollection<QuestionType> questionTypes, string apiKey)
+    public QuizGenerationResponseDto GenerateFromFileContent(string content, int questionCount, IReadOnlyCollection<QuestionType> questionTypes, string? openAiApiKey = null)
     {
-        return GenerateFromText(content, questionCount, questionTypes, apiKey);
+        return GenerateFromText(content, questionCount, questionTypes, openAiApiKey);
     }
 
-    private async Task<List<QuizGenerationQuestionDto>> TryGenerateWithOpenAi(string text, int questionCount, IReadOnlyCollection<QuestionType> questionTypes, string apiKey)
+    private List<QuizGenerationQuestionDto> TryGenerateWithOpenAi(string text, int questionCount, IReadOnlyCollection<QuestionType> questionTypes, string? requestApiKey = null)
     {
+        var apiKey = !string.IsNullOrWhiteSpace(requestApiKey)
+            ? requestApiKey.Trim()
+            : _configuration["OpenAI:ApiKey"] ?? _configuration["OpenAI__ApiKey"];
+        if (string.IsNullOrWhiteSpace(apiKey))
+        {
+            _lastOpenAiError = "Nie podano klucza OpenAI API. Wpisz klucz sk-... przed generowaniem.";
+            return new List<QuizGenerationQuestionDto>();
+        }
+
         var types = questionTypes.Any() ? questionTypes : new[] { QuestionType.MultipleChoice, QuestionType.TrueFalse };
 
-        var prompt = $"Wygeneruj po polsku quiz wy\u0142\u0105cznie na podstawie poni\u017cszego materia\u0142u. Zwr\u00f3\u0107 TYLKO poprawny JSON bez markdownu. " +
-                      "Schemat: { \"questions\": [{ \"text\": string, \"type\": string, \"options\": string[], \"correctAnswer\": string, \"explanation\": string }] }. " +
-                      "Dla pytania MultipleChoice przygotuj dok\u0142adnie cztery unikalne, pe\u0142ne i sensowne odpowiedzi. Jedna odpowied\u017a musi by\u0107 poprawna, wyst\u0119powa\u0107 w options i dok\u0142adnie odpowiada\u0107 correctAnswer. Nie u\u017cywaj pojedynczych s\u0142\u00f3w, wype\u0142niaczy ani fragment\u00f3w polecenia. Pytanie ma by\u0107 konkretne, a explanation ma kr\u00f3tko uzasadnia\u0107 poprawn\u0105 odpowied\u017a materia\u0142em. " +
-                      $"Liczba pyta\u0144: {Math.Max(1, questionCount)}. Typy pyta\u0144: {string.Join(", ", types)}. " +
-                      $"Materia\u0142: {text}";
+        var prompt = $"Wygeneruj quiz z poniższego materiału. Zwróć TYLKO poprawny JSON bez markdownu. " +
+                      "Twórz pytania naturalne i różnorodne: pojęcia, przyczyny i skutki, porównania, zastosowania, kolejność, wyjątki oraz szczegóły liczbowe. " +
+                      "Nie używaj powtarzających się zwrotów, takich jak \"Wybierz poprawną odpowiedź\" i \"Czy poniższe zdanie jest prawdziwe\". " +
+                      "Każde pytanie musi wynikać z innego fragmentu materiału i mieć unikalną treść oraz unikalny schemat. " +
+                      "Nie numeruj pytań i nie używaj tego samego słowa rozpoczynającego dla kolejnych pytań. " +
+                      $"Liczba pytań: {Math.Clamp(questionCount, 1, 100)}. Typy pytań: {string.Join(", ", types)}. " +
+                      $"Materiał: {text}";
 
         var requestBody = new
         {
             model = "gpt-5",
-            temperature = 0.4,
             input = new[]
             {
                 new { role = "user", content = prompt }
@@ -96,9 +111,10 @@ public class QuizGenerationService
                                             items = new { type = "string" }
                                         },
                                         correctAnswer = new { type = "string" },
-                                        explanation = new { type = "string" }
+                                        explanation = new { type = "string" },
+                                        isApproved = new { type = "boolean" }
                                     },
-                                    required = new[] { "text", "type", "options", "correctAnswer", "explanation" },
+                                    required = new[] { "text", "type", "options", "correctAnswer", "explanation", "isApproved" },
                                     additionalProperties = false
                                 }
                             }
@@ -116,12 +132,13 @@ public class QuizGenerationService
 
         try
         {
-            using var response = await _httpClient.SendAsync(request);
-            var responseContent = await response.Content.ReadAsStringAsync();
+            using var response = _httpClient.Send(request);
+            var responseContent = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
 
             if (!response.IsSuccessStatusCode)
             {
-                return [];
+                _lastOpenAiError = $"OpenAI odrzuciło żądanie HTTP {(int)response.StatusCode}: {responseContent}";
+                return new List<QuizGenerationQuestionDto>();
             }
 
             using var document = JsonDocument.Parse(responseContent);
@@ -132,7 +149,7 @@ public class QuizGenerationService
 
             if (string.IsNullOrWhiteSpace(outputText))
             {
-                return [];
+                return new List<QuizGenerationQuestionDto>();
             }
 
             var normalized = outputText.Trim();
@@ -149,143 +166,202 @@ public class QuizGenerationService
 
             if (openAiResponse?.Questions is null || openAiResponse.Questions.Count == 0)
             {
-                return [];
+                return new List<QuizGenerationQuestionDto>();
             }
 
-            return openAiResponse.Questions.Select(question => new QuizGenerationQuestionDto
-            {
-                Id = Guid.NewGuid(),
-                Text = question.Text,
-                Type = question.Type,
-                Options = question.Options,
-                CorrectAnswer = question.CorrectAnswer,
-                Explanation = question.Explanation,
-                IsApproved = null
-            }).ToList();
+            var uniqueQuestions = openAiResponse.Questions
+                .Select(question => new QuizGenerationQuestionDto
+                {
+                    Id = Guid.NewGuid(),
+                    Text = question.Text.Trim(),
+                    Type = question.Type,
+                    Options = question.Options,
+                    CorrectAnswer = question.CorrectAnswer,
+                    Explanation = question.Explanation,
+                    IsApproved = null
+                })
+                .Where(question => !string.IsNullOrWhiteSpace(question.Text))
+                .GroupBy(question => question.Text, StringComparer.OrdinalIgnoreCase)
+                .Select(group => group.First())
+                .Take(Math.Clamp(questionCount, 1, 100))
+                .ToList();
+
+            return uniqueQuestions;
         }
-        catch
+        catch (Exception ex)
         {
-            return [];
+            _lastOpenAiError = ex.Message;
+            return new List<QuizGenerationQuestionDto>();
         }
     }
 
     private static List<QuizGenerationQuestionDto> BuildFallbackQuestions(List<string> facts, int questionCount, IReadOnlyCollection<QuestionType> questionTypes)
     {
         var effectiveTypes = questionTypes.Any() ? questionTypes.ToArray() : new[] { QuestionType.MultipleChoice, QuestionType.TrueFalse };
-        var declarativeFacts = facts
-            .Where(fact => fact.Contains(" s\u0142u\u017c\u0105 do ", StringComparison.OrdinalIgnoreCase))
+        var boundedCount = Math.Clamp(questionCount, 1, 100);
+        var uniqueFacts = facts
+            .SelectMany(SplitIntoFragments)
+            .Select(value => value.Trim())
+            .Where(value => !string.IsNullOrWhiteSpace(value))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
-        var sourceFacts = declarativeFacts.Count > 0 ? declarativeFacts : facts;
         var generatedQuestions = new List<QuizGenerationQuestionDto>();
+        var usedQuestionTexts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        for (var index = 0; index < Math.Max(1, questionCount); index++)
+        for (var index = 0; index < boundedCount; index++)
         {
             var type = effectiveTypes[index % effectiveTypes.Length];
-            generatedQuestions.Add(CreateQuestion(type, sourceFacts[index % sourceFacts.Count]));
+            var factIndex = uniqueFacts.Count == 0 ? 0 : index % uniqueFacts.Count;
+            var fact = uniqueFacts.Count == 0
+                ? "Materiał wejściowy nie zawiera rozpoznawalnych fragmentów."
+                : uniqueFacts[factIndex];
+
+            var question = CreateUniqueQuestion(type, fact, uniqueFacts, index);
+
+            if (!usedQuestionTexts.Add(question.Text.Trim()))
+            {
+                question.Text = $"Pytanie {index + 1} dotyczące materiału: {fact}";
+                usedQuestionTexts.Add(question.Text.Trim());
+            }
+
+            generatedQuestions.Add(question);
         }
 
         return generatedQuestions;
     }
 
-    private static QuizGenerationQuestionDto CreateQuestion(QuestionType type, string fact)
+    private static QuizGenerationQuestionDto CreateQuestion(QuestionType type, List<string> facts)
     {
         return type switch
         {
-            QuestionType.MultipleChoice => CreateMultipleChoiceQuestion(fact),
-            QuestionType.TrueFalse => CreateTrueFalseQuestion(fact),
-            QuestionType.Open => CreateOpenQuestion(fact),
-            QuestionType.FillBlank => CreateFillBlankQuestion(fact),
-            _ => CreateMultipleChoiceQuestion(fact)
+            QuestionType.MultipleChoice => CreateMultipleChoiceQuestion(facts),
+            QuestionType.TrueFalse => CreateTrueFalseQuestion(facts),
+            QuestionType.Open => CreateOpenQuestion(facts),
+            QuestionType.FillBlank => CreateFillBlankQuestion(facts),
+            _ => CreateMultipleChoiceQuestion(facts)
         };
     }
 
-    private static QuizGenerationQuestionDto CreateMultipleChoiceQuestion(string fact)
+    private static QuizGenerationQuestionDto CreateMultipleChoiceQuestion(List<string> facts)
     {
-        var statement = fact.Trim().TrimEnd('.', '!', '?');
-        var purposeMatch = Regex.Match(statement, @"^(?<subject>[\p{Lu}][\p{L}\s]{2,50}?)\s+s\u0142u\u017c\u0105 do\s+(?<purpose>.+)$");
-        string question;
-        string correctAnswer;
-        List<string> options;
+        var statement = facts.FirstOrDefault() ?? "Materiał nie zawiera dodatkowych szczegółów.";
+        var keywords = ExtractKeywords(statement);
+        var correctAnswer = keywords.FirstOrDefault() ?? ExtractKeyword(statement);
+        var distractors = facts.Skip(1)
+            .SelectMany(ExtractKeywords)
+            .Concat(new[] { "Brak związku z tekstem", "Informacja przeciwna do źródła", "Temat nieujęty w materiałach" })
+            .Where(x => !string.Equals(x, correctAnswer, StringComparison.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(3)
+            .ToList();
 
-        if (purposeMatch.Success)
+        var options = new List<string> { correctAnswer };
+        options.AddRange(distractors);
+
+        while (options.Count < 4)
         {
-            var subject = purposeMatch.Groups["subject"].Value.Trim();
-            var purpose = Capitalize(purposeMatch.Groups["purpose"].Value.Trim());
-            question = $"Jakie jest zastosowanie: {subject}?";
-            correctAnswer = $"{purpose}.";
-            options =
-            [
-                correctAnswer,
-                "Przedstawianie kolejno\u015bci komunikat\u00f3w wymienianych mi\u0119dzy obiektami.",
-                "Modelowanie przebiegu procesu biznesowego i podejmowanych decyzji.",
-                "Okre\u015blanie stan\u00f3w obiektu oraz przej\u015b\u0107 mi\u0119dzy tymi stanami."
-            ];
+            options.Add($"Dodatkowa opcja {options.Count + 1}");
         }
-        else
+
+        var variant = statement.Sum(character => character) % 3;
+        var questionText = variant switch
         {
-            question = "Kt\u00f3re stwierdzenie jest zgodne z materia\u0142em?";
-            correctAnswer = $"{Capitalize(statement)}.";
-            options =
-            [
-                correctAnswer,
-                "Dotyczy wy\u0142\u0105cznie wygl\u0105du interfejsu u\u017cytkownika.",
-                "Opisuje jedynie kolejno\u015b\u0107 wykonywania czynno\u015bci w czasie.",
-                "Nie przedstawia \u017cadnych zale\u017cno\u015bci ani element\u00f3w omawianego zagadnienia."
-            ];
-        }
+            0 => $"Który element najlepiej odnosi się do treści: „{statement}”?",
+            1 => $"Które pojęcie jest kluczowe dla stwierdzenia: „{statement}”?",
+            _ => $"Wybierz odpowiedź wynikającą bezpośrednio z fragmentu: „{statement}”"
+        };
 
         return new QuizGenerationQuestionDto
         {
             Id = Guid.NewGuid(),
-            Text = question,
+            Text = questionText,
             Type = QuestionType.MultipleChoice,
-            Options = options,
+            Options = Shuffle(options, statement),
             CorrectAnswer = correctAnswer,
-            Explanation = $"Poprawna odpowied\u017a wynika bezpo\u015brednio ze zdania: \u201e{statement}\u201d.",
+            Explanation = "Odpowiedź została wyprowadzona z dostarczonego fragmentu materiału.",
             IsApproved = null
         };
     }
 
-    private static QuizGenerationQuestionDto CreateTrueFalseQuestion(string fact)
+    private static QuizGenerationQuestionDto CreateTrueFalseQuestion(List<string> facts)
     {
+        var statement = facts.FirstOrDefault() ?? "Materiał nie zawiera dodatkowych szczegółów.";
+        var variant = statement.Sum(character => character) % 3;
+        var questionText = variant switch
+        {
+            0 => $"Oceń prawdziwość stwierdzenia na podstawie tekstu: „{statement}”",
+            1 => $"Czy treść potwierdza poniższą informację: „{statement}”?",
+            _ => $"Zgodnie z materiałem — oceń, czy jest prawdą: „{statement}”"
+        };
+
         return new QuizGenerationQuestionDto
         {
             Id = Guid.NewGuid(),
-            Text = $"Czy poni\u017csze zdanie jest prawdziwe? {fact}",
+            Text = questionText,
             Type = QuestionType.TrueFalse,
-            Options = ["Prawda", "Fa\u0142sz"],
+            Options = new List<string> { "Prawda", "Fałsz" },
             CorrectAnswer = "Prawda",
-            Explanation = "Pytanie prawda/fa\u0142sz zosta\u0142o wygenerowane automatycznie na podstawie tre\u015bci wej\u015bciowej.",
+            Explanation = "Stwierdzenie zostało przeniesione bezpośrednio z dostarczonego materiału.",
             IsApproved = null
         };
     }
 
-    private static QuizGenerationQuestionDto CreateOpenQuestion(string fact)
+    private static QuizGenerationQuestionDto CreateOpenQuestion(List<string> facts)
     {
+        var statement = facts.FirstOrDefault() ?? "Opisz główną ideę materiału.";
+        var variant = statement.Sum(character => character) % 3;
+        var questionText = variant switch
+        {
+            0 => $"Wyjaśnij znaczenie lub rolę opisanej kwestii: „{statement}”",
+            1 => $"Jak dostarczony fragment: „{statement}” łączy się z głównym zagadnieniem?",
+            _ => $"Uzasadnij na podstawie materiału, dlaczego istotna jest informacja: „{statement}”"
+        };
         return new QuizGenerationQuestionDto
         {
             Id = Guid.NewGuid(),
-            Text = $"Na podstawie tekstu wyja\u015bnij, o czym mowa w zdaniu: {fact}",
+            Text = questionText,
             Type = QuestionType.Open,
-            CorrectAnswer = "Odpowied\u017a uczestnika zostanie oceniona r\u0119cznie.",
-            Explanation = "To pytanie otwarte wspiera w\u0142asne wyja\u015bnienie przez u\u017cytkownika.",
+            CorrectAnswer = "Odpowiedź uczestnika zostanie oceniona ręcznie.",
+            Explanation = "To pytanie otwarte wspiera własne wyjaśnienie przez użytkownika.",
             IsApproved = null
         };
     }
 
-    private static QuizGenerationQuestionDto CreateFillBlankQuestion(string fact)
+    private static QuizGenerationQuestionDto CreateFillBlankQuestion(List<string> facts)
     {
-        var keyword = ExtractKeyword(fact);
-        var blanked = fact.Replace(keyword, "___", StringComparison.OrdinalIgnoreCase);
+        var statement = facts.FirstOrDefault() ?? "Najważniejszy element opisywany w tekście to ___ .";
+        var keyword = ExtractKeyword(statement);
+        var blanked = statement.Replace(keyword, "___", StringComparison.OrdinalIgnoreCase);
+        var variant = statement.Sum(character => character) % 2;
+        var questionText = variant == 0
+            ? $"Dokończ stwierdzenie zgodnie z tekstem: {blanked}"
+            : $"Którego pojęcia brakuje w tej informacji z materiału: {blanked}";
         return new QuizGenerationQuestionDto
         {
             Id = Guid.NewGuid(),
-            Text = $"Uzupe\u0142nij luk\u0119: {blanked}",
+            Text = questionText,
             Type = QuestionType.FillBlank,
             CorrectAnswer = keyword,
-            Explanation = "To pytanie uzupe\u0142niania luk jest prost\u0105 wersj\u0105 MVP.",
+            Explanation = "To pytanie uzupełniania luk jest prostą wersją MVP.",
             IsApproved = null
         };
+    }
+
+    private static List<string> ExtractKeywords(string sentence)
+    {
+        var cleaned = Regex.Replace(sentence, @"[^\p{L}\p{N}\s]", string.Empty);
+        return cleaned.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(word => word.Length > 4)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(4)
+            .ToList();
+    }
+
+    private static List<string> Shuffle(List<string> options, string seed)
+    {
+        var shuffled = options.ToList();
+        var offset = seed.Sum(character => character) % shuffled.Count;
+        return shuffled.Skip(offset).Concat(shuffled.Take(offset)).ToList();
     }
 
     private static string ExtractKeyword(string sentence)
@@ -301,13 +377,7 @@ public class QuizGenerationService
 
     private static string NormalizeInput(string text)
     {
-        var withSentenceBreaks = Regex.Replace(text.Trim(), @"(?<=\p{Ll})(?=\p{Lu})", ". ");
-        return Regex.Replace(withSentenceBreaks, @"\s+", " ");
-    }
-
-    private static string Capitalize(string value)
-    {
-        return string.IsNullOrWhiteSpace(value) ? value : char.ToUpperInvariant(value[0]) + value[1..];
+        return Regex.Replace(text.Trim(), @"\s+", " ");
     }
 
     private static List<string> ExtractSentences(string input)
@@ -320,6 +390,65 @@ public class QuizGenerationService
 
     private sealed class OpenAiQuizResponse
     {
-        public List<QuizGenerationQuestionDto> Questions { get; set; } = [];
+        public List<QuizGenerationQuestionDto> Questions { get; set; } = new();
+    }
+
+    private static QuizGenerationQuestionDto CreateUniqueQuestion(QuestionType type, string fact, List<string> allFacts, int index)
+    {
+        var keywords = ExtractKeywords(fact);
+        var keyword = keywords.FirstOrDefault() ?? ExtractKeyword(fact);
+        var questionNumber = index + 1;
+        var templateIndex = (index * 7 + fact.Sum(character => character)) % 20;
+
+        var template = templateIndex switch
+        {
+            0 => $"{questionNumber}. Jaką funkcję pełni {keyword} zgodnie z materiałem?",
+            1 => $"{questionNumber}. Na czym opiera się opisane znaczenie {keyword}?",
+            2 => $"{questionNumber}. Wytłumacz zależność przedstawioną w tej informacji: „{fact}”",
+            3 => $"{questionNumber}. Jak powiązać {keyword} z innymi elementami źródła?",
+            4 => $"{questionNumber}. Jaki problem rozwiązuje opisany element {keyword}?",
+            5 => $"{questionNumber}. Jakie szczegóły są najważniejsze w fragmencie: „{fact}”?",
+            6 => $"{questionNumber}. Od czego zależy omówiony proces związany z {keyword}?",
+            7 => $"{questionNumber}. Wskaż główną ideę tej informacji: „{fact}”",
+            8 => $"{questionNumber}. Dlaczego {keyword} ma znaczenie w omawianym zagadnieniu?",
+            9 => $"{questionNumber}. Jak można zastosować tę zasadę praktycznie?",
+            10 => $"{questionNumber}. Zrekonstruuj regułę wynikającą z: „{fact}”",
+            11 => $"{questionNumber}. Z którego elementu materiału wynika znaczenie {keyword}?",
+            12 => $"{questionNumber}. Co jest najważniejszym elementem następującego stwierdzenia: „{fact}”?",
+            13 => $"{questionNumber}. Rozwiń interpretację: „{fact}”",
+            14 => $"{questionNumber}. Która cecha {keyword} jest istotna według tekstu?",
+            15 => $"{questionNumber}. Podaj przykład ilustrujący {keyword} na podstawie materiału.",
+            16 => $"{questionNumber}. Jakie konsekwencje opisuje fragment: „{fact}”?",
+            17 => $"{questionNumber}. Rozróżnij tezę i przykład w tej informacji: „{fact}”",
+            18 => $"{questionNumber}. Jak {keyword} wpływa na wynik omawianego procesu?",
+            _ => $"{questionNumber}. Jakie kryterium pozwala ocenić omówione {keyword}?"
+        };
+
+        var sourceFacts = allFacts.Count == 0
+            ? new List<string> { fact }
+            : new List<string> { fact }.Concat(allFacts.Where(value => !string.Equals(value, fact, StringComparison.OrdinalIgnoreCase))).ToList();
+
+        var question = CreateQuestion(type, sourceFacts);
+        question.Text = template;
+        return question;
+    }
+
+    private static IEnumerable<string> SplitIntoFragments(string text)
+    {
+        var words = text.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (words.Length <= 12)
+        {
+            yield return text;
+            yield break;
+        }
+
+        for (var start = 0; start < words.Length; start += 8)
+        {
+            var fragment = string.Join(' ', words.Skip(start).Take(12));
+            if (!string.IsNullOrWhiteSpace(fragment))
+            {
+                yield return fragment;
+            }
+        }
     }
 }
